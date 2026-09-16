@@ -129,14 +129,6 @@ function getSettings() {
   try {
     if (fs.existsSync(SETTINGS_FILE)) {
       const saved = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf-8'));
-      if (
-        !saved.geminiModel ||
-        saved.geminiModel === 'gemini-2.0-flash' ||
-        saved.geminiModel === 'gemini-2.5-flash' ||
-        saved.geminiModel === 'gemini-1.5-flash'
-      ) {
-        saved.geminiModel = 'gemini-3.6-flash';
-      }
       return { ...defaults, ...saved };
     }
   } catch { /* use defaults */ }
@@ -153,53 +145,213 @@ ipcMain.handle('settings:save', (_e, settings) => {
   return { ok: true };
 });
 
-// ── Gemini API Helpers (Native Node.js fetch) ──────────────────────────
-async function callGemini(model, apiKey, payload) {
-  const preferredModel = (model === 'gemini-1.5-flash' || model === 'gemini-2.5-flash')
-    ? 'gemini-3.6-flash'
-    : (model || 'gemini-3.6-flash');
+// ── Gemini File API & Resilient Calling Helpers ────────────────────────
+async function uploadFileToGemini(audioBuffer, mimeType, apiKey, sender) {
+  const sizeMB = (audioBuffer.length / (1024 * 1024)).toFixed(1);
+  if (sender) {
+    sender.send('progress', {
+      step: 'uploading',
+      message: `Uploading meeting audio (${sizeMB} MB) to Gemini...`,
+    });
+  }
 
+  const initRes = await fetch(`https://generativelanguage.googleapis.com/upload/v1beta/files?key=${apiKey}`, {
+    method: 'POST',
+    headers: {
+      'X-Goog-Upload-Protocol': 'resumable',
+      'X-Goog-Upload-Command': 'start',
+      'X-Goog-Upload-Header-Content-Length': String(audioBuffer.length),
+      'X-Goog-Upload-Header-Content-Type': mimeType || 'audio/webm',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      file: { display_name: `meeting_audio_${Date.now()}` },
+    }),
+    signal: AbortSignal.timeout(60000),
+  });
+
+  if (!initRes.ok) {
+    const errText = await initRes.text();
+    throw new Error(`Failed to initiate Gemini file upload (${initRes.status}): ${errText}`);
+  }
+
+  const uploadUrl = initRes.headers.get('x-goog-upload-url');
+  if (!uploadUrl) {
+    throw new Error('Gemini File API did not return an upload URL.');
+  }
+
+  const uploadRes = await fetch(uploadUrl, {
+    method: 'POST',
+    headers: {
+      'Content-Length': String(audioBuffer.length),
+      'X-Goog-Upload-Offset': '0',
+      'X-Goog-Upload-Command': 'upload, finalize',
+    },
+    body: audioBuffer,
+    signal: AbortSignal.timeout(180000),
+  });
+
+  if (!uploadRes.ok) {
+    const errText = await uploadRes.text();
+    throw new Error(`Failed to upload audio file data (${uploadRes.status}): ${errText}`);
+  }
+
+  const fileData = await uploadRes.json();
+  let file = fileData?.file;
+  if (!file || !file.name) {
+    throw new Error('Gemini File API did not return valid file metadata.');
+  }
+
+  // Poll until file state becomes ACTIVE (essential for large audio files > 30 min)
+  let pollAttempts = 0;
+  const maxPollAttempts = 45; // Wait up to ~90s if file is being ingested
+  while (file.state === 'PROCESSING' && pollAttempts < maxPollAttempts) {
+    pollAttempts++;
+    if (sender) {
+      sender.send('progress', {
+        step: 'uploading',
+        message: `Processing meeting audio on Google servers (${pollAttempts * 2}s)...`,
+      });
+    }
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    try {
+      const checkRes = await fetch(`https://generativelanguage.googleapis.com/v1beta/${file.name}?key=${apiKey}`, {
+        signal: AbortSignal.timeout(15000),
+      });
+      if (checkRes.ok) {
+        file = await checkRes.json();
+      }
+    } catch (pollErr) {
+      console.warn('Error checking file status:', pollErr.message);
+    }
+  }
+
+  if (file.state === 'FAILED') {
+    throw new Error('Gemini audio processing failed on Google servers.');
+  }
+
+  return file;
+}
+
+async function deleteGeminiFile(fileName, apiKey) {
+  if (!fileName) return;
+  try {
+    await fetch(`https://generativelanguage.googleapis.com/v1beta/${fileName}?key=${apiKey}`, {
+      method: 'DELETE',
+      signal: AbortSignal.timeout(15000),
+    });
+  } catch (err) {
+    console.warn(`Failed to clean up Gemini file ${fileName}:`, err.message);
+  }
+}
+
+async function callGemini(model, apiKey, payload, sender) {
+  const preferredModel = model || 'gemini-3.6-flash';
+
+  // Priority list with currently active models and audio specialists
   const modelsToTry = Array.from(new Set([
     preferredModel,
     'gemini-3.6-flash',
+    'gemini-3.8-flash',
+    'gemini-3.5-transcribe',
     'gemini-3.7-flash',
-    'gemini-3.5-flash',
-    'gemini-flash-latest',
-  ]));
+  ])).filter(Boolean);
+
   let lastError = null;
 
-  for (const m of modelsToTry) {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent?key=${apiKey}`;
-    try {
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
+  for (let mi = 0; mi < modelsToTry.length; mi++) {
+    const m = modelsToTry[mi];
+    const maxRetries = 3;
 
-      if (res.ok) {
-        return await res.json();
-      }
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+      try {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent?key=${apiKey}`;
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(180000), // 3-minute timeout for heavy audio transcription
+        });
 
-      const errText = await res.text();
-      lastError = new Error(`Gemini API error [${m}] (${res.status}): ${errText}`);
-      // If 404 (model not found), try next model in fallback list
-      if (res.status !== 404) {
-        throw lastError;
-      }
-    } catch (e) {
-      lastError = e;
-      if (e.message && !e.message.includes('404')) {
-        throw e;
+        if (res.ok) {
+          return await res.json();
+        }
+
+        const errText = await res.text();
+        lastError = new Error(`Gemini API error [${m}] (${res.status}): ${errText}`);
+
+        // If model doesn't exist or is deprecated (404), break immediately to try next fallback model
+        if (res.status === 404) {
+          console.warn(`Model ${m} returned 404, moving to next model...`);
+          break;
+        }
+
+        const isTransient = res.status === 503 || res.status === 429 || res.status === 500 || res.status === 504;
+
+        if (isTransient && attempt < maxRetries) {
+          // Exponential backoff with jitter (5s, 10s, 20s...) so spikes in demand can subside
+          const baseDelay = Math.pow(2, attempt) * 2500;
+          const jitter = Math.floor(Math.random() * 1500);
+          const delayMs = Math.min(25000, baseDelay + jitter);
+
+          if (sender) {
+            sender.send('progress', {
+              step: 'retrying',
+              message: `${m} busy (${res.status}). Retrying in ${Math.round(delayMs / 1000)}s (attempt ${attempt}/${maxRetries})...`,
+            });
+          }
+          await new Promise((r) => setTimeout(r, delayMs));
+          continue;
+        }
+
+        // Retries exhausted for this model: break out to try next fallback model
+        break;
+      } catch (err) {
+        lastError = err;
+        if (attempt < maxRetries) {
+          const delayMs = (attempt * 3000) + Math.floor(Math.random() * 1000);
+          if (sender) {
+            sender.send('progress', {
+              step: 'retrying',
+              message: `Connection glitch (${err.message}). Retrying in ${Math.round(delayMs / 1000)}s (attempt ${attempt}/${maxRetries})...`,
+            });
+          }
+          await new Promise((r) => setTimeout(r, delayMs));
+          continue;
+        }
+        break;
       }
     }
+
+    // If another fallback model is available, notify and try next
+    if (mi < modelsToTry.length - 1 && sender) {
+      sender.send('progress', {
+        step: 'retrying',
+        message: `${m} unavailable. Switching to fallback model (${modelsToTry[mi + 1]})...`,
+      });
+    }
   }
-  throw lastError || new Error('Gemini API call failed');
+
+  throw lastError || new Error('All Gemini models failed to process request.');
 }
 
-async function transcribeAudioWithGemini(audioBuffer, mimeType, apiKey, model) {
-  const base64Audio = audioBuffer.toString('base64');
-  const prompt = `You are an expert meeting transcription assistant.
+async function transcribeAudioWithGemini(audioBuffer, mimeType, apiKey, model, sender) {
+  let uploadedFile = null;
+  try {
+    // 1. Upload via Gemini File API and wait for ACTIVE status
+    uploadedFile = await uploadFileToGemini(audioBuffer, mimeType, apiKey, sender);
+    if (!uploadedFile || !uploadedFile.uri) {
+      throw new Error('Gemini File API did not return a valid file URI.');
+    }
+
+    if (sender) {
+      sender.send('progress', {
+        step: 'transcribing',
+        message: 'Transcribing meeting speech with Gemini AI...',
+      });
+    }
+
+    const prompt = `You are an expert meeting transcription assistant.
 Listen carefully to the recorded audio of this meeting and transcribe all spoken dialogue word-for-word.
 Prepend approximate timestamps formatted as [MM:SS] to each line.
 Example format:
@@ -208,28 +360,37 @@ Example format:
 If there is no audible speech, return "[NO_SPEECH]".
 Output only the raw transcript text, with no preamble or code fences.`;
 
-  const payload = {
-    contents: [
-      {
-        parts: [
-          {
-            inlineData: {
-              mimeType: mimeType || 'audio/webm',
-              data: base64Audio,
+    const payload = {
+      contents: [
+        {
+          parts: [
+            {
+              fileData: {
+                mimeType: uploadedFile.mimeType || mimeType || 'audio/webm',
+                fileUri: uploadedFile.uri,
+              },
             },
-          },
-          { text: prompt },
-        ],
+            { text: prompt },
+          ],
+        },
+      ],
+      generationConfig: {
+        maxOutputTokens: 8192,
       },
-    ],
-  };
+    };
 
-  const data = await callGemini(model, apiKey, payload);
-  const text = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-  return text.trim();
+    const data = await callGemini(model, apiKey, payload, sender);
+    const text = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+    return text.trim();
+  } finally {
+    // Always clean up the temporary uploaded audio from Google storage
+    if (uploadedFile?.name) {
+      await deleteGeminiFile(uploadedFile.name, apiKey);
+    }
+  }
 }
 
-async function generateMomWithGemini(transcript, title, apiKey, model) {
+async function generateMomWithGemini(transcript, title, apiKey, model, sender) {
   const cleanTx = (transcript || '').trim();
   if (!cleanTx || cleanTx === '[NO_SPEECH]') {
     return {
@@ -271,7 +432,7 @@ Return ONLY a valid JSON object (no markdown, no backticks, no commentary) adher
     },
   };
 
-  const data = await callGemini(model, apiKey, payload);
+  const data = await callGemini(model, apiKey, payload, sender);
   let raw = data?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
   raw = raw.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/i, '').trim();
 
@@ -282,6 +443,68 @@ Return ONLY a valid JSON object (no markdown, no backticks, no commentary) adher
     if (jsonMatch) return JSON.parse(jsonMatch[0]);
     throw new Error('Failed to parse Gemini MOM JSON response.');
   }
+}
+
+// ── Unified Session Audio Processing ──────────────────────────────────
+async function processSessionAudio(sessionId, sender) {
+  const sessionDir = path.join(STATE_DIR, sessionId);
+  if (!fs.existsSync(sessionDir)) {
+    throw new Error('Session folder does not exist.');
+  }
+
+  let audioPath = path.join(sessionDir, 'audio.webm');
+  let mimeType = 'audio/webm';
+  if (!fs.existsSync(audioPath) || fs.statSync(audioPath).size === 0) {
+    audioPath = path.join(sessionDir, 'audio.wav');
+    mimeType = 'audio/wav';
+  }
+
+  if (!fs.existsSync(audioPath) || fs.statSync(audioPath).size === 0) {
+    throw new Error('No audio file found in this session.');
+  }
+
+  const settings = getSettings();
+  const apiKey = settings.geminiApiKey || process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    const msg = 'Gemini API Key is missing. Please configure your API key in Settings.';
+    if (sender) sender.send('progress', { step: 'error', message: msg, sessionId });
+    throw new Error(msg);
+  }
+
+  const model = settings.geminiModel || 'gemini-2.5-flash';
+  const audioBuffer = fs.readFileSync(audioPath);
+  const txFile = path.join(sessionDir, 'transcript.txt');
+  const momFile = path.join(sessionDir, 'mom.json');
+  const metaFile = path.join(sessionDir, 'meta.json');
+
+  let title = 'Meeting';
+  let meta = {};
+  if (fs.existsSync(metaFile)) {
+    try {
+      meta = JSON.parse(fs.readFileSync(metaFile, 'utf-8'));
+      if (meta.title) title = meta.title;
+    } catch {}
+  }
+
+  // 1. Transcribe audio with Gemini File API
+  if (sender) sender.send('progress', { step: 'transcribing', message: 'Transcribing meeting audio with Gemini...', sessionId });
+  const transcript = await transcribeAudioWithGemini(audioBuffer, mimeType, apiKey, model, sender);
+  fs.writeFileSync(txFile, transcript || '', 'utf-8');
+
+  // 2. Generate structured MOM with Gemini
+  if (sender) sender.send('progress', { step: 'summarizing', message: 'Generating Minutes of Meeting with Gemini...', sessionId });
+  const mom = await generateMomWithGemini(transcript, title, apiKey, model, sender);
+  fs.writeFileSync(momFile, JSON.stringify(mom, null, 2), 'utf-8');
+
+  // 3. Save session metadata
+  meta.title = meta.title || title;
+  meta.session_id = sessionId;
+  meta.started_at = meta.started_at || parseInt(sessionId.replace('session_', ''), 10) || (Date.now() / 1000);
+  meta.ended_at = Date.now() / 1000;
+  fs.writeFileSync(metaFile, JSON.stringify(meta, null, 2));
+
+  if (sender) sender.send('progress', { step: 'done', message: 'Done!', sessionId });
+  return { ok: true, sessionId };
 }
 
 // ── Session IPC ────────────────────────────────────────────────────────
@@ -339,51 +562,23 @@ ipcMain.handle('session:stop', async (event) => {
     // Clean up active session state file
     try { fs.unlinkSync(STATE_FILE); } catch {}
 
-    const audioPath = path.join(state.session_dir, 'audio.webm');
-    if (!fs.existsSync(audioPath) || fs.statSync(audioPath).size === 0) {
-      sender.send('progress', { step: 'error', message: 'No audio was captured.' });
-      return { error: 'No audio was captured.' };
-    }
-
-    const settings = getSettings();
-    const apiKey = settings.geminiApiKey || process.env.GEMINI_API_KEY;
-    if (!apiKey) {
-      const msg = 'Gemini API Key is missing. Please configure your API key in Settings.';
-      sender.send('progress', { step: 'error', message: msg });
-      return { error: msg };
-    }
-
-    const model = settings.geminiModel || 'gemini-2.5-flash';
-    const audioBuffer = fs.readFileSync(audioPath);
-    const txFile = path.join(state.session_dir, 'transcript.txt');
-    const momFile = path.join(state.session_dir, 'mom.json');
-
-    // 1. Transcribe audio with Gemini
-    sender.send('progress', { step: 'transcribing', message: 'Transcribing meeting audio with Gemini...' });
-    const transcript = await transcribeAudioWithGemini(audioBuffer, 'audio/webm', apiKey, model);
-    fs.writeFileSync(txFile, transcript || '', 'utf-8');
-
-    // 2. Generate structured MOM with Gemini
-    sender.send('progress', { step: 'summarizing', message: 'Generating Minutes of Meeting with Gemini...' });
-    const mom = await generateMomWithGemini(transcript, state.title, apiKey, model);
-    fs.writeFileSync(momFile, JSON.stringify(mom, null, 2), 'utf-8');
-
-    // 3. Save session metadata
-    const meta = {
-      title: state.title || 'Meeting',
-      session_id: state.session_id,
-      started_at: state.started_at,
-      ended_at: Date.now() / 1000,
-    };
-    fs.writeFileSync(path.join(state.session_dir, 'meta.json'), JSON.stringify(meta, null, 2));
-
-    sender.send('progress', { step: 'done', message: 'Done!', sessionId: state.session_id });
-    return { ok: true, sessionId: state.session_id };
+    return await processSessionAudio(state.session_id, sender);
   } catch (err) {
     console.error('Stop session processing failed:', err);
     try { fs.unlinkSync(STATE_FILE); } catch {}
-    sender.send('progress', { step: 'error', message: err.message || 'Processing failed.' });
+    sender.send('progress', { step: 'error', message: err.message || 'Processing failed.', sessionId: state?.session_id });
     return { error: err.message || 'Processing failed.' };
+  }
+});
+
+ipcMain.handle('session:reprocess', async (event, sessionId) => {
+  const sender = event.sender;
+  try {
+    return await processSessionAudio(sessionId, sender);
+  } catch (err) {
+    console.error(`Reprocessing session ${sessionId} failed:`, err);
+    sender.send('progress', { step: 'error', message: err.message || 'Reprocessing failed.', sessionId });
+    return { error: err.message || 'Reprocessing failed.' };
   }
 });
 
@@ -421,7 +616,11 @@ ipcMain.handle('session:list', () => {
       meta.session_id = d;
     }
 
+    const audioWebm = path.join(dir, 'audio.webm');
+    const audioWav = path.join(dir, 'audio.wav');
     meta.hasMom = fs.existsSync(momFile);
+    meta.hasAudio = (fs.existsSync(audioWebm) && fs.statSync(audioWebm).size > 0) ||
+                    (fs.existsSync(audioWav) && fs.statSync(audioWav).size > 0);
     meta.session_id = meta.session_id || d;
     return meta;
   });

@@ -39,7 +39,7 @@ function momToMarkdown(mom) {
   return lines.join('\n');
 }
 
-export default function MomViewer({ sessionId }) {
+export default function MomViewer({ sessionId, onReprocess }) {
   const [mom, setMom] = useState(null);
   const [transcript, setTranscript] = useState(null);
   const [showTranscript, setShowTranscript] = useState(false);
@@ -89,8 +89,22 @@ export default function MomViewer({ sessionId }) {
   if (!mom) {
     return (
       <div className="mom-viewer__empty">
-        <div className="mom-viewer__empty-icon">📄</div>
-        <div>No MOM data found for this session.</div>
+        <div className="mom-viewer__empty-icon">🎙️</div>
+        <div style={{ fontSize: '16px', fontWeight: 600, color: '#f3f4f6', marginBottom: '8px' }}>
+          No Minutes of Meeting Generated
+        </div>
+        <div style={{ color: '#9ca3af', fontSize: '13px', maxWidth: '380px', marginBottom: '20px', lineHeight: '1.5' }}>
+          This meeting was recorded, but MOM has not been processed or was interrupted.
+        </div>
+        {onReprocess && (
+          <button
+            className="settings__save-btn"
+            style={{ width: 'auto', padding: '10px 24px', background: 'linear-gradient(135deg, #6366f1, #8b5cf6)', cursor: 'pointer' }}
+            onClick={onReprocess}
+          >
+            ⚡ Process Audio & Generate MOM
+          </button>
+        )}
       </div>
     );
   }

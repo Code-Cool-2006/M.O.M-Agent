@@ -66,9 +66,9 @@ export default function SettingsPanel() {
           onChange={(e) => update('geminiModel', e.target.value)}
         >
           <option value="gemini-3.6-flash">Gemini 3.6 Flash (Recommended — Fast & Accurate)</option>
-          <option value="gemini-3.7-flash">Gemini 3.7 Flash (Latest 3.7)</option>
-          <option value="gemini-3.5-flash">Gemini 3.5 Flash</option>
-          <option value="gemini-flash-latest">Gemini Flash Latest</option>
+          <option value="gemini-3.8-flash">Gemini 3.8 Flash (Latest Flash)</option>
+          <option value="gemini-3.5-transcribe">Gemini 3.5 Transcribe (Audio Specialist)</option>
+          <option value="gemini-3.7-flash">Gemini 3.7 Flash</option>
         </select>
         <p className="settings__hint">
           Model used for audio listening, transcription, and MOM structuring.

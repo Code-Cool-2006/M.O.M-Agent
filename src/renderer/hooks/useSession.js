@@ -3,8 +3,9 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 export function useSession() {
   const [sessions, setSessions] = useState([]);
   const [status, setStatus] = useState({ recording: false });
-  const [processing, setProcessing] = useState(null); // null | step name
+  const [progress, setProgress] = useState({ step: null, message: '' }); // { step, message }
   const [errorMessage, setErrorMessage] = useState(null);
+  const [activeSessionId, setActiveSessionId] = useState(null);
 
   const recorderRef = useRef(null);
   const chunksRef = useRef([]);
@@ -22,6 +23,7 @@ export function useSession() {
       setStatus(st || { recording: false });
       if (st && st.recording && st.session_id) {
         activeSessionIdRef.current = st.session_id;
+        setActiveSessionId(st.session_id);
       }
     } catch (err) {
       console.error('Failed to refresh sessions:', err);
@@ -34,15 +36,19 @@ export function useSession() {
 
   useEffect(() => {
     const unsub = window.momAPI.onProgress((data) => {
+      if (data.sessionId) {
+        activeSessionIdRef.current = data.sessionId;
+        setActiveSessionId(data.sessionId);
+      }
       if (data.step === 'error') {
-        setProcessing('error');
+        setProgress({ step: 'error', message: data.message || 'Processing failed.' });
         setErrorMessage(data.message || 'Processing failed.');
         refresh();
       } else {
-        setProcessing(data.step);
+        setProgress({ step: data.step, message: data.message || '' });
         if (data.step === 'done') {
           setTimeout(() => {
-            setProcessing(null);
+            setProgress({ step: null, message: '' });
             setErrorMessage(null);
             refresh();
           }, 1200);
@@ -159,12 +165,15 @@ export function useSession() {
       return { error: err };
     }
 
-    // 4. Start recording via MediaRecorder
+    // 4. Start recording via MediaRecorder with speech-optimized bitrate (48 kbps)
     const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
       ? 'audio/webm;codecs=opus'
       : 'audio/webm';
 
-    const recorder = new MediaRecorder(destination.stream, { mimeType });
+    const recorder = new MediaRecorder(destination.stream, {
+      mimeType,
+      audioBitsPerSecond: 48000,
+    });
     chunksRef.current = [];
 
     recorder.ondataavailable = (e) => {
@@ -181,7 +190,7 @@ export function useSession() {
   }, [cleanupAudio, refresh]);
 
   const stopSession = useCallback(async () => {
-    setProcessing('stopping');
+    setProgress({ step: 'stopping', message: 'Finalizing recording...' });
     setErrorMessage(null);
 
     const sessionId = activeSessionIdRef.current;
@@ -209,19 +218,40 @@ export function useSession() {
     try {
       const result = await window.momAPI.stopSession();
       if (result && result.error) {
-        setProcessing('error');
+        setProgress({ step: 'error', message: result.error });
         setErrorMessage(result.error);
       }
       return result;
     } catch (err) {
-      setProcessing('error');
+      setProgress({ step: 'error', message: err.message || 'Error stopping session' });
       setErrorMessage(err.message || 'Error stopping session');
       return { error: err.message };
     }
   }, [cleanupAudio]);
 
+  const reprocessSession = useCallback(async (sessionId) => {
+    if (!sessionId) return;
+    activeSessionIdRef.current = sessionId;
+    setActiveSessionId(sessionId);
+    setProgress({ step: 'uploading', message: 'Starting audio processing...' });
+    setErrorMessage(null);
+
+    try {
+      const result = await window.momAPI.reprocessSession(sessionId);
+      if (result && result.error) {
+        setProgress({ step: 'error', message: result.error });
+        setErrorMessage(result.error);
+      }
+      return result;
+    } catch (err) {
+      setProgress({ step: 'error', message: err.message || 'Reprocessing failed.' });
+      setErrorMessage(err.message || 'Reprocessing failed.');
+      return { error: err.message };
+    }
+  }, []);
+
   const dismissError = useCallback(() => {
-    setProcessing(null);
+    setProgress({ step: null, message: '' });
     setErrorMessage(null);
     refresh();
   }, [refresh]);
@@ -234,11 +264,14 @@ export function useSession() {
   return {
     sessions,
     status,
-    processing,
+    processing: progress.step,
+    progressMessage: progress.message,
+    activeSessionId,
     errorMessage,
     dismissError,
     startSession,
     stopSession,
+    reprocessSession,
     deleteSession,
     refresh,
   };

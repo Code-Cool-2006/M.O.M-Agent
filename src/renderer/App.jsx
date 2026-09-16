@@ -12,10 +12,13 @@ export default function App() {
     sessions,
     status,
     processing,
+    progressMessage,
+    activeSessionId,
     errorMessage,
     dismissError,
     startSession,
     stopSession,
+    reprocessSession,
     deleteSession,
   } = useSession();
 
@@ -46,13 +49,16 @@ export default function App() {
   };
 
   const renderContent = () => {
-    // Show processing overlay when stopping
+    // Show processing overlay when stopping or reprocessing
     if (processing) {
+      const retryId = activeSessionId || selectedSessionId;
       return (
         <ProcessingSteps
           currentStep={processing}
+          progressMessage={progressMessage}
           errorMessage={errorMessage}
           onDismiss={dismissError}
+          onRetry={retryId ? () => reprocessSession(retryId) : null}
         />
       );
     }
@@ -62,7 +68,10 @@ export default function App() {
         return <SettingsPanel />;
       case 'mom':
         return selectedSessionId ? (
-          <MomViewer sessionId={selectedSessionId} />
+          <MomViewer
+            sessionId={selectedSessionId}
+            onReprocess={() => reprocessSession(selectedSessionId)}
+          />
         ) : (
           <RecordingView status={status} onStart={startSession} onStop={stopSession} />
         );

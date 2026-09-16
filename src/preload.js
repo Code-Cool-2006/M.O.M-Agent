@@ -10,6 +10,7 @@ contextBridge.exposeInMainWorld('momAPI', {
   getMom: (sessionId) => ipcRenderer.invoke('session:get-mom', sessionId),
   getTranscript: (sessionId) => ipcRenderer.invoke('session:get-transcript', sessionId),
   deleteSession: (sessionId) => ipcRenderer.invoke('session:delete', sessionId),
+  reprocessSession: (sessionId) => ipcRenderer.invoke('session:reprocess', sessionId),
 
   // Audio capture sources
   getDesktopSources: () => ipcRenderer.invoke('desktop-capturer:get-sources'),
