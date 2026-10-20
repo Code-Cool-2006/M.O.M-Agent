@@ -2,9 +2,9 @@ import React from 'react';
 
 const STEPS = [
   { key: 'stopping', label: 'Stopping recording' },
-  { key: 'uploading', label: 'Uploading & preparing audio' },
-  { key: 'transcribing', label: 'Transcribing speech with Gemini' },
-  { key: 'summarizing', label: 'Generating Minutes of Meeting' },
+  { key: 'uploading', label: 'Preparing audio' },
+  { key: 'transcribing', label: 'Transcribing speech with Whisper AI' },
+  { key: 'summarizing', label: 'Generating Minutes of Meeting with Ollama' },
   { key: 'done', label: 'Done!' },
 ];
 

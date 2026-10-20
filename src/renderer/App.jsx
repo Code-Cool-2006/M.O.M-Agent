@@ -15,6 +15,7 @@ export default function App() {
     progressMessage,
     activeSessionId,
     errorMessage,
+    liveTranscript,
     dismissError,
     startSession,
     stopSession,
@@ -73,12 +74,22 @@ export default function App() {
             onReprocess={() => reprocessSession(selectedSessionId)}
           />
         ) : (
-          <RecordingView status={status} onStart={startSession} onStop={stopSession} />
+          <RecordingView
+            status={status}
+            liveTranscript={liveTranscript}
+            onStart={startSession}
+            onStop={stopSession}
+          />
         );
       case 'recording':
       default:
         return (
-          <RecordingView status={status} onStart={startSession} onStop={stopSession} />
+          <RecordingView
+            status={status}
+            liveTranscript={liveTranscript}
+            onStart={startSession}
+            onStop={stopSession}
+          />
         );
     }
   };

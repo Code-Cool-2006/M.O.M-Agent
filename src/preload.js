@@ -15,9 +15,19 @@ contextBridge.exposeInMainWorld('momAPI', {
   // Audio capture sources
   getDesktopSources: () => ipcRenderer.invoke('desktop-capturer:get-sources'),
 
-  // Settings
+  // Settings & Health
   getSettings: () => ipcRenderer.invoke('settings:get'),
   saveSettings: (settings) => ipcRenderer.invoke('settings:save', settings),
+  testLlmConnection: (endpoint) => ipcRenderer.invoke('llm:test-connection', endpoint),
+
+  // Live Continuous Transcription
+  sendAudioChunk: (sessionId, pcmData, timeOffset) =>
+    ipcRenderer.invoke('session:chunk-audio', { sessionId, pcmData, timeOffset }),
+  onTranscriptChunk: (callback) => {
+    const handler = (_e, data) => callback(data);
+    ipcRenderer.on('transcript:chunk', handler);
+    return () => ipcRenderer.removeListener('transcript:chunk', handler);
+  },
 
   // Window controls
   minimize: () => ipcRenderer.send('app:minimize'),
@@ -29,5 +39,15 @@ contextBridge.exposeInMainWorld('momAPI', {
     const handler = (_e, data) => callback(data);
     ipcRenderer.on('progress', handler);
     return () => ipcRenderer.removeListener('progress', handler);
+  },
+
+  // In-Renderer WebLLM (WebGPU)
+  onWebllmGenerate: (callback) => {
+    const handler = (_e, data) => callback(data);
+    ipcRenderer.on('webllm:generate', handler);
+    return () => ipcRenderer.removeListener('webllm:generate', handler);
+  },
+  sendWebllmResult: (sessionId, result) => {
+    ipcRenderer.send(`webllm:result:${sessionId}`, result);
   },
 });

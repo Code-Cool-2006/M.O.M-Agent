@@ -1,17 +1,44 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 
+function downsampleTo16k(inputSamples, inputSampleRate) {
+  if (inputSampleRate === 16000) return inputSamples;
+  const ratio = inputSampleRate / 16000;
+  const newLength = Math.round(inputSamples.length / ratio);
+  const result = new Float32Array(newLength);
+  let offsetResult = 0;
+  let offsetBuffer = 0;
+  while (offsetResult < result.length) {
+    const nextOffsetBuffer = Math.round((offsetResult + 1) * ratio);
+    let accum = 0;
+    let count = 0;
+    for (let i = offsetBuffer; i < nextOffsetBuffer && i < inputSamples.length; i++) {
+      accum += inputSamples[i];
+      count++;
+    }
+    result[offsetResult] = count > 0 ? accum / count : inputSamples[offsetBuffer];
+    offsetResult++;
+    offsetBuffer = nextOffsetBuffer;
+  }
+  return result;
+}
+
 export function useSession() {
   const [sessions, setSessions] = useState([]);
   const [status, setStatus] = useState({ recording: false });
   const [progress, setProgress] = useState({ step: null, message: '' }); // { step, message }
   const [errorMessage, setErrorMessage] = useState(null);
   const [activeSessionId, setActiveSessionId] = useState(null);
+  const [liveTranscript, setLiveTranscript] = useState([]);
 
   const recorderRef = useRef(null);
   const chunksRef = useRef([]);
   const audioCtxRef = useRef(null);
+  const scriptNodeRef = useRef(null);
+  const muteGainRef = useRef(null);
+  const pcmAccumulatorRef = useRef([]);
   const activeStreamsRef = useRef([]);
   const activeSessionIdRef = useRef(null);
+  const sessionStartTimeRef = useRef(0);
 
   const refresh = useCallback(async () => {
     try {
@@ -34,6 +61,7 @@ export function useSession() {
     refresh();
   }, [refresh]);
 
+  // Listen for progress updates from main process during stop/reprocess
   useEffect(() => {
     const unsub = window.momAPI.onProgress((data) => {
       if (data.sessionId) {
@@ -58,7 +86,44 @@ export function useSession() {
     return unsub;
   }, [refresh]);
 
-  // Clean up all active audio tracks and contexts
+  // Listen for live continuous transcription chunks from Whisper
+  useEffect(() => {
+    const unsubTranscript = window.momAPI.onTranscriptChunk((data) => {
+      if (data && data.text) {
+        setLiveTranscript((prev) => [
+          ...prev,
+          {
+            id: `${data.timeOffset || Date.now()}_${Math.random()}`,
+            timestamp: data.timestamp || '',
+            text: data.rawText || data.text,
+            fullText: data.text,
+          },
+        ]);
+      }
+    });
+    return unsubTranscript;
+  }, []);
+
+  // Listen for WebLLM generation requests from main process (Option 3: WebGPU)
+  useEffect(() => {
+    if (!window.momAPI || !window.momAPI.onWebllmGenerate) return;
+    const unsub = window.momAPI.onWebllmGenerate(async ({ sessionId, transcript, title, model }) => {
+      try {
+        setProgress({ step: 'summarizing', message: 'Initializing WebGPU shader engine...' });
+        const { generateMomWithWebLlm } = await import('../services/webllmService.js');
+        const mom = await generateMomWithWebLlm(transcript, title, model, (statusText) => {
+          setProgress({ step: 'summarizing', message: statusText });
+        });
+        window.momAPI.sendWebllmResult(sessionId, { ok: true, mom });
+      } catch (err) {
+        console.warn('WebLLM generation failed in renderer:', err);
+        window.momAPI.sendWebllmResult(sessionId, { ok: false, error: err.message });
+      }
+    });
+    return unsub;
+  }, []);
+
+  // Clean up all active audio tracks, processors, and contexts
   const cleanupAudio = useCallback(() => {
     try {
       if (recorderRef.current && recorderRef.current.state !== 'inactive') {
@@ -67,6 +132,23 @@ export function useSession() {
     } catch {}
     recorderRef.current = null;
     chunksRef.current = [];
+
+    if (scriptNodeRef.current) {
+      try {
+        scriptNodeRef.current.disconnect();
+        scriptNodeRef.current.onaudioprocess = null;
+      } catch {}
+      scriptNodeRef.current = null;
+    }
+
+    if (muteGainRef.current) {
+      try {
+        muteGainRef.current.disconnect();
+      } catch {}
+      muteGainRef.current = null;
+    }
+
+    pcmAccumulatorRef.current = [];
 
     activeStreamsRef.current.forEach((stream) => {
       try {
@@ -85,6 +167,7 @@ export function useSession() {
 
   const startSession = useCallback(async (title) => {
     setErrorMessage(null);
+    setLiveTranscript([]);
     cleanupAudio();
 
     // 1. Initialize session in main process
@@ -95,13 +178,13 @@ export function useSession() {
     }
 
     activeSessionIdRef.current = result.session_id;
+    sessionStartTimeRef.current = Date.now();
 
     // 2. Acquire audio streams (system loopback + microphone)
     let systemStream = null;
     let micStream = null;
 
     try {
-      // System audio loopback via desktopCapturer
       const sources = await window.momAPI.getDesktopSources();
       const primarySource = sources && sources.length > 0 ? sources[0] : null;
 
@@ -115,10 +198,11 @@ export function useSession() {
           video: {
             mandatory: {
               chromeMediaSource: 'desktop',
+              chromeMediaSourceId: primarySource.id,
             },
           },
         });
-        // Release video track immediately; we only capture audio
+        // Release video track immediately; we only capture system audio
         systemStream.getVideoTracks().forEach((track) => track.stop());
         activeStreamsRef.current.push(systemStream);
       }
@@ -127,7 +211,6 @@ export function useSession() {
     }
 
     try {
-      // Microphone capture
       micStream = await navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: true,
@@ -165,7 +248,7 @@ export function useSession() {
       return { error: err };
     }
 
-    // 4. Start recording via MediaRecorder with speech-optimized bitrate (48 kbps)
+    // 4. Start recording full session via MediaRecorder with speech-optimized bitrate (48 kbps)
     const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
       ? 'audio/webm;codecs=opus'
       : 'audio/webm';
@@ -182,31 +265,115 @@ export function useSession() {
       }
     };
 
-    recorder.start(1000); // 1-second chunks
+    recorder.start(1000); // 1-second chunks for permanent storage
     recorderRef.current = recorder;
+
+    // 5. Setup continuous real-time chunk processor for Whisper live transcription
+    let settings = {};
+    try {
+      settings = await window.momAPI.getSettings();
+    } catch {}
+
+    const chunkSeconds = Math.max(4, Math.min(15, settings?.chunkInterval || 6));
+    const targetSampleCount = audioCtx.sampleRate * chunkSeconds;
+    pcmAccumulatorRef.current = [];
+
+    const bufferSize = 4096;
+    const scriptNode = audioCtx.createScriptProcessor(bufferSize, 1, 1);
+    scriptNodeRef.current = scriptNode;
+
+    const muteGain = audioCtx.createGain();
+    muteGain.gain.value = 0;
+    muteGainRef.current = muteGain;
+
+    scriptNode.onaudioprocess = (e) => {
+      const input = e.inputBuffer.getChannelData(0);
+      pcmAccumulatorRef.current.push(new Float32Array(input));
+
+      let totalLen = 0;
+      for (let i = 0; i < pcmAccumulatorRef.current.length; i++) {
+        totalLen += pcmAccumulatorRef.current[i].length;
+      }
+
+      if (totalLen >= targetSampleCount) {
+        const merged = new Float32Array(totalLen);
+        let offset = 0;
+        for (let i = 0; i < pcmAccumulatorRef.current.length; i++) {
+          merged.set(pcmAccumulatorRef.current[i], offset);
+          offset += pcmAccumulatorRef.current[i].length;
+        }
+        pcmAccumulatorRef.current = [];
+
+        const downsampled = downsampleTo16k(merged, audioCtx.sampleRate);
+        const curSessionId = activeSessionIdRef.current;
+        const elapsedSecs = Math.max(0, Math.floor((Date.now() - sessionStartTimeRef.current) / 1000) - chunkSeconds);
+
+        if (curSessionId) {
+          window.momAPI.sendAudioChunk(
+            curSessionId,
+            downsampled.buffer,
+            elapsedSecs
+          ).catch((err) => console.warn('Live chunk error:', err));
+        }
+      }
+    };
+
+    destination.connect(scriptNode);
+    scriptNode.connect(muteGain);
+    muteGain.connect(audioCtx.destination);
 
     await refresh();
     return { ok: true, session_id: result.session_id };
   }, [cleanupAudio, refresh]);
 
   const stopSession = useCallback(async () => {
-    setProgress({ step: 'stopping', message: 'Finalizing recording...' });
+    setProgress({ step: 'stopping', message: 'Finalizing recording and live transcription...' });
     setErrorMessage(null);
 
     const sessionId = activeSessionIdRef.current;
     const recorder = recorderRef.current;
 
+    // Flush any remaining accumulated audio if at least ~1.5s
+    if (pcmAccumulatorRef.current.length > 0 && audioCtxRef.current && sessionId) {
+      try {
+        let totalLen = 0;
+        for (let i = 0; i < pcmAccumulatorRef.current.length; i++) {
+          totalLen += pcmAccumulatorRef.current[i].length;
+        }
+        if (totalLen >= audioCtxRef.current.sampleRate * 1.5) {
+          const merged = new Float32Array(totalLen);
+          let offset = 0;
+          for (let i = 0; i < pcmAccumulatorRef.current.length; i++) {
+            merged.set(pcmAccumulatorRef.current[i], offset);
+            offset += pcmAccumulatorRef.current[i].length;
+          }
+          const downsampled = downsampleTo16k(merged, audioCtxRef.current.sampleRate);
+          const elapsedSecs = Math.max(0, Math.floor((Date.now() - sessionStartTimeRef.current) / 1000));
+          await window.momAPI.sendAudioChunk(sessionId, downsampled.buffer, elapsedSecs);
+        }
+      } catch (err) {
+        console.warn('Error flushing final audio chunk:', err);
+      }
+    }
+
     // Collect recorded audio
     if (recorder && recorder.state !== 'inactive') {
+      try {
+        if (typeof recorder.requestData === 'function') {
+          recorder.requestData();
+        }
+      } catch {}
       await new Promise((resolve) => {
-        recorder.onstop = resolve;
+        recorder.onstop = () => setTimeout(resolve, 50);
         recorder.stop();
       });
     }
 
     // Package audio chunks into array buffer and send to main process
-    if (chunksRef.current.length > 0 && sessionId) {
-      const blob = new Blob(chunksRef.current, { type: 'audio/webm' });
+    if (sessionId) {
+      const blob = chunksRef.current.length > 0
+        ? new Blob(chunksRef.current, { type: 'audio/webm' })
+        : new Blob([new Uint8Array(44)], { type: 'audio/wav' });
       const buffer = await blob.arrayBuffer();
       await window.momAPI.saveAudio(sessionId, new Uint8Array(buffer));
     }
@@ -214,7 +381,7 @@ export function useSession() {
     // Clean up streams & audio context
     cleanupAudio();
 
-    // Trigger AI transcription and summarization in main process
+    // Trigger AI summarization and MOM generation in main process
     try {
       const result = await window.momAPI.stopSession();
       if (result && result.error) {
@@ -268,6 +435,7 @@ export function useSession() {
     progressMessage: progress.message,
     activeSessionId,
     errorMessage,
+    liveTranscript,
     dismissError,
     startSession,
     stopSession,
