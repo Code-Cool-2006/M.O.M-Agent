@@ -1,0 +1,39 @@
+# AutoFix terminal mode config for M.O.M-Agent.
+
+[model]
+base_url    = "http://127.0.0.1:8080/v1"
+name        = "qwen3-4b"
+api_key     = "local"
+context     = 4096
+max_tokens  = 2048
+temperature = 0.2
+
+[server]
+autostart = true
+windows = 'E:\start-server.bat'
+macos   = '/Volumes/USB/llama/llama-server -m /Volumes/USB/models/Qwen3-4B-Q4_K_M.gguf --port 8080 -c 8192 -ngl 99 --jinja'
+linux   = ''
+health_url = ""
+startup_timeout_sec = 180
+stop_on_exit = false
+
+[project]
+test_command = "npm test"
+
+[permissions]
+mode = "ask"
+allowed_commands = [
+    "npm test",
+    "node src/services/__tests__.js",
+    "git status",
+    "git diff",
+    "git log",
+]
+forbidden_paths = [".github/**", ".env", ".env.*", "*.pem", "*.key", "id_rsa*"]
+
+[limits]
+max_turns_per_request = 25
+max_file_edit_lines   = 300
+command_timeout_sec   = 120
+max_retries           = 3
+max_tool_output_chars = 8000
